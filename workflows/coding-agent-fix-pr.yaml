@@ -1,0 +1,615 @@
+name: Coding Agent PR Workflow
+
+on:
+  workflow_call:
+    inputs:
+      jira_issue_key:
+        required: true
+        type: string
+      branch_name:
+        required: true
+        type: string
+    secrets:
+      CURSOR_API_KEY:
+        required: true
+      JIRA_API_TOKEN:
+        required: true
+      GITHUB_CODING_AGENT_APP_ID:
+        required: true
+      GITHUB_CODING_AGENT_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      jira_issue_key:
+        description: 'Jira Issue Key (e.g., RND-123)'
+        required: true
+        type: string
+      branch_name:
+        description: 'Branch name to use (e.g., RND-123-Coding-Agent)'
+        required: true
+        type: string
+
+concurrency:
+  group: coding-agent-fix-pr-${{ inputs.jira_issue_key }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: read
+  actions: read
+  checks: write
+  id-token: write
+
+jobs:
+  coding-agent-pr:
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+    steps:
+      - name: Create GitHub App token
+        uses: actions/create-github-app-token@v1
+        id: app_token
+        with:
+          app-id: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+          private-key: ${{ secrets.GITHUB_CODING_AGENT_KEY }}
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download existing files from blob storage
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ secrets.AZURE_STORAGE_ACCOUNT }}
+        run: |
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          BLOB_PREFIX=$(echo $JIRA_KEY | tr '-' '_')
+          TICKET_DIR=".coding_agent/$BLOB_PREFIX"
+          mkdir -p "$TICKET_DIR"
+
+          # Try to download, but don't fail if files don't exist (for initial runs)
+          # Download direct files (pattern * doesn't match path separators)
+          az storage blob download-batch \
+            --account-name $AZURE_STORAGE_ACCOUNT \
+            --source coding-agent \
+            --destination ".coding_agent" \
+            --pattern "$BLOB_PREFIX/*" \
+            2>/dev/null || true
+
+          # Download files in subdirectories (like attachments)
+          az storage blob download-batch \
+            --account-name $AZURE_STORAGE_ACCOUNT \
+            --source coding-agent \
+            --destination ".coding_agent" \
+            --pattern "$BLOB_PREFIX/*/*" \
+            2>/dev/null || true
+
+          # Log result: list downloaded files or message if none
+          if [ -d "$TICKET_DIR" ] && [ "$(ls -A $TICKET_DIR 2>/dev/null)" ]; then
+            echo "Downloaded files from blob storage:"
+            find "$TICKET_DIR" -type f -exec echo "  {}" \;
+          else
+            echo "No existing files found in blob storage (this is normal for first run)"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r .github/scripts/jira_issue_extractor/requirements.txt
+          pip install pyyaml
+
+      - name: Install Cursor CLI
+        run: |
+          curl https://cursor.com/install -fsS | bash
+          echo "$HOME/.cursor/bin" >> $GITHUB_PATH
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "Coding-Agent[bot]"
+          git config --global user.email "Coding-Agent[bot]@users.noreply.github.com"
+
+      - name: Checkout branch
+        id: checkout_branch
+        run: |
+          BRANCH_NAME="${{ inputs.branch_name }}"
+          echo "Checking out existing branch: $BRANCH_NAME"
+          
+          # Check if branch exists
+          if git ls-remote --heads origin "$BRANCH_NAME" | grep -q "$BRANCH_NAME"; then
+            echo "branch_exists=true" >> $GITHUB_OUTPUT
+            git fetch origin "$BRANCH_NAME"
+            git checkout "$BRANCH_NAME"
+            echo "Successfully checked out branch: $BRANCH_NAME"
+          else
+            echo "branch_exists=false" >> $GITHUB_OUTPUT
+            echo "Error: Branch $BRANCH_NAME does not exist"
+            exit 1
+          fi
+
+      - name: Check if .coding_agent directory exists
+        id: check_coding_agent
+        run: |
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+          if [ -d "$TICKET_DIR" ] && [ "$(ls -A $TICKET_DIR 2>/dev/null)" ]; then
+            echo "coding_agent_exists=true" >> $GITHUB_OUTPUT
+            echo "$TICKET_DIR directory exists with files"
+          else
+            echo "coding_agent_exists=false" >> $GITHUB_OUTPUT
+            echo "$TICKET_DIR directory does not exist or is empty"
+          fi
+
+      - name: Extract Jira issue
+        if: steps.check_coding_agent.outputs.coding_agent_exists == 'false'
+        env:
+          JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+          JIRA_USER_EMAIL: ${{ vars.JIRA_USER_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_ISSUE_KEY: ${{ inputs.jira_issue_key }}
+        run: |
+          python .github/scripts/jira_issue_extractor/extract_jira_issue.py
+          TICKET_DIR=".coding_agent/$(echo ${{ inputs.jira_issue_key }} | tr '-' '_')"
+          if [ ! -f "$TICKET_DIR/issue_info.md" ]; then
+            echo "Error: issue_info.md was not created"
+            exit 1
+          fi
+          echo "Jira issue extracted successfully"
+
+      - name: Generate branch diff
+        if: steps.check_coding_agent.outputs.coding_agent_exists == 'false'
+        run: |
+          BRANCH_NAME="${{ inputs.branch_name }}"
+          DEFAULT_BRANCH="main"
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+          
+          # Ensure ticket directory exists
+          mkdir -p "$TICKET_DIR"
+          
+          # Generate diff between current branch and default branch
+          git diff "$DEFAULT_BRANCH".."$BRANCH_NAME" > "$TICKET_DIR/branch_diff.txt" || echo "" > "$TICKET_DIR/branch_diff.txt"
+          
+          if [ -s "$TICKET_DIR/branch_diff.txt" ]; then
+            echo "Generated diff file with $(wc -l < "$TICKET_DIR/branch_diff.txt") lines"
+          else
+            echo "No differences found between $DEFAULT_BRANCH and $BRANCH_NAME"
+            echo "No changes detected" > "$TICKET_DIR/branch_diff.txt"
+          fi
+
+      - name: Find existing PR
+        id: find_pr
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          BRANCH_NAME="${{ inputs.branch_name }}"
+          PR_JSON=$(gh pr list --head "$BRANCH_NAME" --state open --json number,headRefName || echo "[]")
+
+          if [ "$PR_JSON" != "[]" ] && [ -n "$PR_JSON" ]; then
+            PR_NUMBER=$(echo "$PR_JSON" | jq -r '.[0].number')
+            echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+            echo "pr_exists=true" >> $GITHUB_OUTPUT
+            echo "Found PR #$PR_NUMBER"
+          else
+            echo "pr_exists=false" >> $GITHUB_OUTPUT
+            echo "No open PR found for this branch"
+          fi
+
+      - name: Fetch PR comments
+        id: fetch_comments
+        if: steps.find_pr.outputs.pr_exists == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          PR_NUMBER="${{ steps.find_pr.outputs.pr_number }}"
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+
+          # Ensure ticket directory exists
+          mkdir -p "$TICKET_DIR"
+
+          # Fetch issue comments (PR comments)
+          gh api "repos/${{ github.repository }}/issues/$PR_NUMBER/comments" > "$TICKET_DIR/issue_comments.json" || echo "[]" > "$TICKET_DIR/issue_comments.json"
+
+          # Fetch review comments (code review comments)
+          gh api "repos/${{ github.repository }}/pulls/$PR_NUMBER/comments" > "$TICKET_DIR/review_comments.json" || echo "[]" > "$TICKET_DIR/review_comments.json"
+
+      - name: Process PR comments
+        if: steps.find_pr.outputs.pr_exists == 'true'
+        env:
+          JIRA_ISSUE_KEY: ${{ inputs.jira_issue_key }}
+        run: |
+          python3 .github/scripts/process_pr_comments.py
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+          COMMENT_COUNT=$(python3 -c "import json; data = json.load(open('$TICKET_DIR/pr_comments.json')); print(len(data.get('comments', [])))")
+          echo "comments_count=$COMMENT_COUNT" >> $GITHUB_OUTPUT
+
+      - name: Convert comments to YAML
+        if: steps.find_pr.outputs.pr_exists == 'true'
+        env:
+          JIRA_ISSUE_KEY: ${{ inputs.jira_issue_key }}
+        run: |
+          python3 .github/scripts/convert_comments_to_yaml.py
+
+      - name: Load handled comments
+        id: load_handled
+        if: steps.find_pr.outputs.pr_exists == 'true'
+        run: |
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+          if [ -f "$TICKET_DIR/handled_comments.yaml" ]; then
+            echo "handled_file_exists=true" >> $GITHUB_OUTPUT
+            echo "Found existing handled_comments.yaml"
+          else
+            echo "handled_file_exists=false" >> $GITHUB_OUTPUT
+            echo "No handled_comments.yaml found, will create new one"
+          fi
+
+      - name: Run Cursor CLI
+        if: steps.find_pr.outputs.pr_exists == 'true'
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+        run: |
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+          
+          # Build the prompt
+          PROMPT=""
+          
+          # Add Jira issue context if available
+          if [ -f "$TICKET_DIR/issue_info.md" ]; then
+            PROMPT="Review the Jira issue requirements in $TICKET_DIR/issue_info.md. "
+          fi
+          
+          # Add PR comments context
+          if [ -f "$TICKET_DIR/pr_comments.yaml" ]; then
+            PROMPT="${PROMPT}Review and fix the issues mentioned in $TICKET_DIR/pr_comments.yaml. Only address comments that haven't been processed yet (check $TICKET_DIR/handled_comments.yaml if it exists). "
+          fi
+          
+          # Add diff context if available
+          if [ -f "$TICKET_DIR/branch_diff.txt" ]; then
+            PROMPT="${PROMPT}IMPORTANT: Review the changes already made on this branch (see $TICKET_DIR/branch_diff.txt) and avoid redoing work that's already been implemented. Only implement what's missing from the Jira ticket that hasn't been done yet. "
+          fi
+          
+          # Add final instruction
+          if [ -f "$TICKET_DIR/pr_comments.yaml" ]; then
+            PROMPT="${PROMPT}After making changes, update $TICKET_DIR/handled_comments.yaml with the comment IDs you processed."
+          else
+            PROMPT="${PROMPT}Store the plan in $TICKET_DIR/plan.md and a summary of actions in $TICKET_DIR/summary.md."
+          fi
+          
+          agent -p "$PROMPT" --output-format text --force --model auto
+
+      - name: Format plan and summary files
+        if: steps.find_pr.outputs.pr_exists == 'true'
+        run: |
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          # Ensure plan.md exists
+          if [ ! -f "$TICKET_DIR/plan.md" ]; then
+            echo "# Implementation Plan" > "$TICKET_DIR/plan.md"
+          fi
+
+          # Append timestamp header
+          echo "" >> "$TICKET_DIR/plan.md"
+          echo "## [$TIMESTAMP] - PR Comments Fix" >> "$TICKET_DIR/plan.md"
+          echo "" >> "$TICKET_DIR/plan.md"
+          echo "---" >> "$TICKET_DIR/plan.md"
+
+          # Ensure summary.md exists
+          if [ ! -f "$TICKET_DIR/summary.md" ]; then
+            echo "# Implementation Summary" > "$TICKET_DIR/summary.md"
+          fi
+
+          # Append timestamp header
+          echo "" >> "$TICKET_DIR/summary.md"
+          echo "## [$TIMESTAMP] - PR Comments Fix" >> "$TICKET_DIR/summary.md"
+          echo "" >> "$TICKET_DIR/summary.md"
+          echo "---" >> "$TICKET_DIR/summary.md"
+
+          # Ensure handled_comments.yaml exists
+          if [ ! -f "$TICKET_DIR/handled_comments.yaml" ]; then
+            echo "handled_comments: []" > "$TICKET_DIR/handled_comments.yaml"
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Install Node dependencies
+        run: yarn install
+
+      - name: Fix lint issues
+        run: yarn run lint:fix
+
+      - name: Commit changes
+        run: |
+          BRANCH_NAME="${{ inputs.branch_name }}"
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+
+          git add -A
+          
+          # Check if package.json is in the staged changes
+          if git diff --cached --name-only | grep -q "^package.json$"; then
+            echo "package.json was changed, keeping yarn.lock"
+          else
+            echo "package.json was not changed, excluding yarn.lock"
+            # Unstage yarn.lock if it was staged
+            git reset HEAD yarn.lock 2>/dev/null || true
+          fi
+
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Address PR comments for $JIRA_KEY
+
+            - Processed PR comments
+            - Applied fixes via Cursor CLI
+            - Updated comment tracking"
+            git push origin "$BRANCH_NAME"
+            echo "Changes committed and pushed to $BRANCH_NAME"
+          fi
+
+      - name: Set outputs for deployment
+        id: set_outputs
+        run: |
+          BRANCH_NAME="${{ inputs.branch_name }}"
+          echo "branch_name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          # Remove dashes from Jira issue key for slot name
+          SLOT_NAME=$(echo "$JIRA_KEY" | tr -d '-')
+          echo "slot_name=$SLOT_NAME" >> $GITHUB_OUTPUT
+          # Jira title from issue_info.json for Slack notification (single-line, fallback to key)
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+          if [ -f "$TICKET_DIR/issue_info.json" ]; then
+            JIRA_TITLE=$(jq -r '.summary // ""' "$TICKET_DIR/issue_info.json" 2>/dev/null | tr '\n' ' ' | xargs || echo "")
+          else
+            JIRA_TITLE=""
+          fi
+          if [ -z "$JIRA_TITLE" ] || [ "$JIRA_TITLE" = "null" ]; then
+            JIRA_TITLE="$JIRA_KEY"
+          fi
+          echo "jira_title<<END_JIRA_TITLE" >> $GITHUB_OUTPUT
+          echo "$JIRA_TITLE" >> $GITHUB_OUTPUT
+          echo "END_JIRA_TITLE" >> $GITHUB_OUTPUT
+
+      - name: Upload files to blob storage
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ secrets.AZURE_STORAGE_ACCOUNT }}
+        continue-on-error: true
+        run: |
+          JIRA_KEY="${{ inputs.jira_issue_key }}"
+          TICKET_DIR=".coding_agent/$(echo $JIRA_KEY | tr '-' '_')"
+
+          # Only upload if directory exists and has files
+          if [ -d "$TICKET_DIR" ] && [ "$(ls -A $TICKET_DIR 2>/dev/null)" ]; then
+            az storage blob upload-batch \
+              --account-name $AZURE_STORAGE_ACCOUNT \
+              --destination coding-agent \
+              --source "$TICKET_DIR" \
+              --destination-path "$(echo $JIRA_KEY | tr '-' '_')" \
+              --overwrite
+            echo "Uploaded files to blob storage"
+          else
+            echo "No files to upload"
+          fi
+    outputs:
+      branch_name: ${{ steps.set_outputs.outputs.branch_name }}
+      slot_name: ${{ steps.set_outputs.outputs.slot_name }}
+      jira_issue_key: ${{ inputs.jira_issue_key }}
+      jira_title: ${{ steps.set_outputs.outputs.jira_title }}
+      pr_number: ${{ steps.find_pr.outputs.pr_number }}
+      pr_exists: ${{ steps.find_pr.outputs.pr_exists }}
+
+  deploy:
+    needs: coding-agent-pr
+    uses: ./.github/workflows/deploy-custom-url.yaml
+    with:
+      branch_name: ${{ needs.coding-agent-pr.outputs.branch_name }}
+      slot_name: ${{ needs.coding-agent-pr.outputs.slot_name }}
+    secrets:
+      GITHUB_CODING_AGENT_APP_ID: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+      GITHUB_CODING_AGENT_KEY: ${{ secrets.GITHUB_CODING_AGENT_KEY }}
+      AZURE_STATIC_WEB_APPS_API_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+      REACT_APP_DESCOPE_PROJECT_ID: ${{ secrets.REACT_APP_DESCOPE_PROJECT_ID }}
+      REACT_APP_MSAL_AUTHORITY: ${{ secrets.REACT_APP_MSAL_AUTHORITY }}
+      REACT_APP_MSAL_CLIENT_ID: ${{ secrets.REACT_APP_MSAL_CLIENT_ID }}
+      REACT_APP_APPLICATIONINSIGHTS_CONNECTION_STRING: ${{ secrets.REACT_APP_APPLICATIONINSIGHTS_CONNECTION_STRING }}
+
+  update-pr:
+    needs: [coding-agent-pr, deploy]
+    if: needs.coding-agent-pr.outputs.pr_exists == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub App token
+        uses: actions/create-github-app-token@v1
+        id: app_token
+        with:
+          app-id: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+          private-key: ${{ secrets.GITHUB_CODING_AGENT_KEY }}
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Update PR with completion status
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          PR_NUMBER="${{ needs.coding-agent-pr.outputs.pr_number }}"
+          JIRA_KEY="${{ needs.coding-agent-pr.outputs.jira_issue_key }}"
+          DEPLOYMENT_URL="${{ needs.deploy.outputs.static_web_app_url }}"
+          
+          if [ -z "$PR_NUMBER" ] || [ "$PR_NUMBER" == "null" ]; then
+            echo "Error: PR number is not available"
+            exit 1
+          fi
+          
+          COMMENT_BODY="✅ **Coding Agent finished processing PR comments for $JIRA_KEY**
+          
+          Changes have been committed and pushed to the branch.
+          
+          "
+          
+          if [ -n "$DEPLOYMENT_URL" ] && [ "$DEPLOYMENT_URL" != "null" ] && [ "$DEPLOYMENT_URL" != "" ]; then
+            COMMENT_BODY+="🚀 **Deployment Ready for Testing**
+          
+          Your changes have been deployed to a custom environment:
+          
+          **Deployment URL:** [$DEPLOYMENT_URL]($DEPLOYMENT_URL)
+          
+          You can use this link to test your changes before merging.
+          
+          "
+          fi
+          
+          COMMENT_BODY+="---
+          
+          *This update was posted automatically by the Coding Agent workflow.*"
+          
+          gh pr comment "$PR_NUMBER" --body "$COMMENT_BODY"
+          echo "PR #$PR_NUMBER updated with completion status"
+
+  notify-slack:
+    needs: [coding-agent-pr, deploy, update-pr]
+    if: always()
+    runs-on: ubuntu-latest
+    environment:
+      name: dev
+    steps:
+      - name: Create GitHub App token
+        uses: actions/create-github-app-token@v1
+        id: app_token
+        with:
+          app-id: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+          private-key: ${{ secrets.GITHUB_CODING_AGENT_KEY }}
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ steps.app_token.outputs.token }}
+          ref: ${{ needs.coding-agent-pr.outputs.branch_name }}
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Send Slack notification
+        env:
+          SLACK_WEBHOOK: ${{ vars.CODING_AGENT_SLACK_RND_WEBHOOK }}
+        run: |
+          JIRA_KEY="${{ needs.coding-agent-pr.outputs.jira_issue_key }}"
+          JIRA_TITLE="${{ needs.coding-agent-pr.outputs.jira_title }}"
+          BRANCH_NAME="${{ needs.coding-agent-pr.outputs.branch_name }}"
+          PR_NUMBER="${{ needs.coding-agent-pr.outputs.pr_number }}"
+          DEPLOYMENT_URL="${{ needs.deploy.outputs.static_web_app_url }}"
+          PR_EXISTS="${{ needs.coding-agent-pr.outputs.pr_exists }}"
+          JIRA_BASE_URL="${{ vars.JIRA_BASE_URL }}"
+          GITHUB_SERVER_URL="${{ github.server_url }}"
+          GITHUB_REPOSITORY="${{ github.repository }}"
+          GITHUB_RUN_ID="${{ github.run_id }}"
+          
+          # Fallback to Jira key if title output was empty
+          if [ -z "$JIRA_TITLE" ] || [ "$JIRA_TITLE" = "null" ]; then
+            JIRA_TITLE="$JIRA_KEY"
+          fi
+          
+          # Real newline for Slack mrkdwn (literal \n is not interpreted)
+          NEWLINE=$'\n'
+          
+          # Determine status
+          if [ "${{ needs.coding-agent-pr.result }}" == "success" ] && [ "${{ needs.deploy.result }}" == "success" ]; then
+            STATUS="✅ Success"
+            COLOR="good"
+            STATUS_EMOJI="✅"
+          else
+            STATUS="❌ Failed"
+            COLOR="danger"
+            STATUS_EMOJI="❌"
+          fi
+          
+          # Build fields array using jq for proper JSON escaping
+          FIELDS=$(jq -n \
+            --arg status "*Status:*${NEWLINE}$STATUS" \
+            --arg jira_issue "*Jira Issue:*${NEWLINE}<$JIRA_BASE_URL/browse/$JIRA_KEY|$JIRA_KEY>" \
+            --arg jira_title "*Jira Title:*${NEWLINE}$JIRA_TITLE" \
+            --arg branch "*Branch:*${NEWLINE}\`$BRANCH_NAME\`" \
+            '[
+              {"type": "mrkdwn", "text": $status},
+              {"type": "mrkdwn", "text": $jira_issue},
+              {"type": "mrkdwn", "text": $jira_title},
+              {"type": "mrkdwn", "text": $branch}
+            ]')
+          
+          # Add PR field if available
+          if [ "$PR_EXISTS" == "true" ] && [ -n "$PR_NUMBER" ] && [ "$PR_NUMBER" != "null" ]; then
+            FIELDS=$(echo "$FIELDS" | jq --arg pr "*PR:*${NEWLINE}<$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$PR_NUMBER|#$PR_NUMBER>" '. += [{"type": "mrkdwn", "text": $pr}]')
+          fi
+          
+          # Build blocks array
+          BLOCKS=$(jq -n \
+            --arg header_text "Coding Agent PR Update - $JIRA_KEY" \
+            --argjson fields "$FIELDS" \
+            '[
+              {
+                "type": "header",
+                "text": {
+                  "type": "plain_text",
+                  "text": $header_text
+                }
+              },
+              {
+                "type": "section",
+                "fields": $fields
+              }
+            ]')
+          
+          # Add deployment URL section if available
+          if [ -n "$DEPLOYMENT_URL" ] && [ "$DEPLOYMENT_URL" != "null" ] && [ "$DEPLOYMENT_URL" != "" ]; then
+            BLOCKS=$(echo "$BLOCKS" | jq --arg deployment "*🚀 Deployment URL:*${NEWLINE}<$DEPLOYMENT_URL|$DEPLOYMENT_URL>" \
+              '. += [{"type": "section", "text": {"type": "mrkdwn", "text": $deployment}}]')
+          fi
+          
+          # Add workflow run section and divider
+          BLOCKS=$(echo "$BLOCKS" | jq --arg workflow "*Workflow Run:*${NEWLINE}<$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID|View Run>" \
+            '. += [
+              {"type": "section", "text": {"type": "mrkdwn", "text": $workflow}},
+              {"type": "divider"}
+            ]')
+          
+          # Build final message using jq
+          SLACK_MESSAGE=$(jq -n \
+            --arg text "Coding Agent PR Update - $JIRA_KEY" \
+            --argjson blocks "$BLOCKS" \
+            '{text: $text, blocks: $blocks}')
+          
+          # Send to Slack
+          if [ -n "$SLACK_WEBHOOK" ] && [ "$SLACK_WEBHOOK" != "" ]; then
+            curl -X POST -H 'Content-type: application/json' \
+              --data "$SLACK_MESSAGE" \
+              "$SLACK_WEBHOOK" || echo "Failed to send Slack notification"
+            echo "Slack notification sent"
+          else
+            echo "SLACK_WEBHOOK not set, skipping notification"
+          fi

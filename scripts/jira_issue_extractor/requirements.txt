@@ -1,0 +1,4 @@
+# Standalone requirements for Jira Issue Extractor
+# This script is independent from the rest of the codebase
+
+requests>=2.31.0

@@ -1,0 +1,89 @@
+name: Coding Agent Event Dispatch Workflow
+
+run-name: Coding Agent for ${{ github.event.client_payload.jira_issue_key }}
+
+on:
+  repository_dispatch:
+    types: [coding_agent]
+
+concurrency:
+  group: coding-agent-${{ github.event.client_payload.jira_issue_key }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write      # Allows pushing code
+  pull-requests: write # Allows creating PRs
+  actions: write       # Allows triggering other workflows
+  checks: write        # Needed for custom url deployment
+  issues: read
+  id-token: write
+
+jobs:
+  check-branch:
+    runs-on: ubuntu-latest
+    outputs:
+      branch_exists: ${{ steps.branch_check.outputs.branch_exists }}
+      jira_issue_key: ${{ steps.validate.outputs.jira_issue_key }}
+      branch_name: ${{ steps.validate.outputs.branch_name }}
+    steps:
+      - name: Validate jira_issue_key
+        id: validate
+        run: |
+          JIRA_ISSUE_KEY="${{ github.event.client_payload.jira_issue_key }}"
+          if [ -z "$JIRA_ISSUE_KEY" ]; then
+            echo "Error: jira_issue_key is required in the event payload"
+            exit 1
+          fi
+          if [[ ! "$JIRA_ISSUE_KEY" =~ ^([Rr][Nn][Dd]|[Rr][Ee][Ss])-[0-9]+$ ]]; then
+            echo "Error: Invalid issue key format: $JIRA_ISSUE_KEY"
+            echo "Issue key should be in format: RND-123 or RES-123 (case insensitive)"
+            exit 1
+          fi
+          # Convert to uppercase for consistency
+          JIRA_ISSUE_KEY=$(echo "$JIRA_ISSUE_KEY" | tr '[:lower:]' '[:upper:]')
+          echo "jira_issue_key=$JIRA_ISSUE_KEY" >> $GITHUB_OUTPUT
+          echo "branch_name=${JIRA_ISSUE_KEY}-Coding-Agent" >> $GITHUB_OUTPUT
+          echo "Issue key validated: $JIRA_ISSUE_KEY"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check if branch exists
+        id: branch_check
+        run: |
+          BRANCH_NAME="${{ steps.validate.outputs.branch_name }}"
+          if git ls-remote --heads origin "$BRANCH_NAME" | grep -q "$BRANCH_NAME"; then
+            echo "branch_exists=true" >> $GITHUB_OUTPUT
+            echo "Branch $BRANCH_NAME exists"
+          else
+            echo "branch_exists=false" >> $GITHUB_OUTPUT
+            echo "Branch $BRANCH_NAME does not exist"
+          fi
+
+  initial-commit:
+    needs: check-branch
+    if: needs.check-branch.outputs.branch_exists == 'false'
+    uses: ./.github/workflows/coding-agent-initial-commit.yaml
+    with:
+      jira_issue_key: ${{ needs.check-branch.outputs.jira_issue_key }}
+      branch_name: ${{ needs.check-branch.outputs.branch_name }}
+    secrets:
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+      GITHUB_CODING_AGENT_APP_ID: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+      GITHUB_CODING_AGENT_KEY: ${{ secrets.GITHUB_CODING_AGENT_KEY }}
+
+  fix-pr:
+    needs: check-branch
+    if: needs.check-branch.outputs.branch_exists == 'true'
+    uses: ./.github/workflows/coding-agent-fix-pr.yaml
+    with:
+      jira_issue_key: ${{ needs.check-branch.outputs.jira_issue_key }}
+      branch_name: ${{ needs.check-branch.outputs.branch_name }}
+    secrets:
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+      GITHUB_CODING_AGENT_APP_ID: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+      GITHUB_CODING_AGENT_KEY: ${{ secrets.GITHUB_CODING_AGENT_KEY }}

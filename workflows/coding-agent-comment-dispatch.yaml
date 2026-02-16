@@ -1,0 +1,124 @@
+name: Coding Agent Comment Dispatch
+
+run-name: Coding Agent triggered by comment on PR #${{ github.event.issue.number }}
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: read
+  actions: write
+  checks: write
+  id-token: write
+
+jobs:
+  check-and-dispatch:
+    runs-on: ubuntu-latest
+    # Only run if this is a PR comment (not an issue comment)
+    if: contains(github.event.comment.body, '@coding_agent') && github.event.issue.pull_request
+    outputs:
+      jira_issue_key: ${{ steps.get_pr.outputs.jira_issue_key }}
+      branch_name: ${{ steps.get_pr.outputs.branch_name }}
+    steps:
+      - name: Create GitHub App token
+        uses: actions/create-github-app-token@v1
+        id: app_token
+        with:
+          app-id: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+          private-key: ${{ secrets.GITHUB_CODING_AGENT_KEY }}
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Get PR details
+        id: get_pr
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          PR_NUMBER="${{ github.event.issue.number }}"
+
+          # Get PR details
+          PR_JSON=$(gh pr view "$PR_NUMBER" --json headRefName,number,state || echo "")
+
+          if [ -z "$PR_JSON" ] || [ "$PR_JSON" = "null" ]; then
+            echo "Error: Could not fetch PR details"
+            gh pr comment "$PR_NUMBER" --body "❌ Error: Could not fetch PR details for PR #$PR_NUMBER." 2>/dev/null || true
+            exit 1
+          fi
+
+          PR_STATE=$(echo "$PR_JSON" | jq -r '.state')
+          if [ "$PR_STATE" != "OPEN" ]; then
+            echo "Error: PR #$PR_NUMBER is not open (state: $PR_STATE)"
+            gh pr comment "$PR_NUMBER" --body "❌ Error: PR #$PR_NUMBER is not open (state: $PR_STATE). Coding Agent can only process open PRs." 2>/dev/null || true
+            exit 1
+          fi
+
+          BRANCH_NAME=$(echo "$PR_JSON" | jq -r '.headRefName')
+          if [ -z "$BRANCH_NAME" ] || [ "$BRANCH_NAME" = "null" ]; then
+            echo "Error: Could not extract branch name from PR"
+            gh pr comment "$PR_NUMBER" --body "❌ Error: Could not extract branch name from PR #$PR_NUMBER." 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "branch_name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+          echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+          echo "pr_state=$PR_STATE" >> $GITHUB_OUTPUT
+          echo "PR #$PR_NUMBER is on branch: $BRANCH_NAME"
+
+          # Extract jira_issue_key from branch name (look for RND- or RES- pattern anywhere in branch name, case insensitive)
+          if [[ "$BRANCH_NAME" =~ ([Rr][Nn][Dd]|[Rr][Ee][Ss])-[0-9]+ ]]; then
+            JIRA_ISSUE_KEY="${BASH_REMATCH[0]}"
+            # Convert to uppercase for consistency
+            JIRA_ISSUE_KEY=$(echo "$JIRA_ISSUE_KEY" | tr '[:lower:]' '[:upper:]')
+            echo "jira_issue_key=$JIRA_ISSUE_KEY" >> $GITHUB_OUTPUT
+            echo "Extracted Jira issue key: $JIRA_ISSUE_KEY"
+          else
+            echo "Error: Branch name \"$BRANCH_NAME\" does not contain a valid Jira issue key (RND-123 or RES-123 format)"
+            gh pr comment "$PR_NUMBER" --body "❌ Error: Branch name \"$BRANCH_NAME\" does not contain a valid Jira issue key. Expected format: RND-123 or RES-123 (case insensitive)" 2>/dev/null || true
+            exit 1
+          fi
+
+      - name: Validate jira_issue_key format
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          JIRA_ISSUE_KEY="${{ steps.get_pr.outputs.jira_issue_key }}"
+          PR_NUMBER="${{ steps.get_pr.outputs.pr_number }}"
+          
+          if [[ ! "$JIRA_ISSUE_KEY" =~ ^([Rr][Nn][Dd]|[Rr][Ee][Ss])-[0-9]+$ ]]; then
+            ERROR_MSG="❌ Error: Invalid issue key format: $JIRA_ISSUE_KEY
+
+          Issue key should be in format: RND-123 or RES-123 (case insensitive)"
+            echo "$ERROR_MSG"
+            gh pr comment "$PR_NUMBER" --body "$ERROR_MSG" 2>/dev/null || true
+            exit 1
+          fi
+          echo "Jira issue key validated: $JIRA_ISSUE_KEY"
+
+      - name: Post confirmation comment
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          PR_NUMBER="${{ github.event.issue.number }}"
+          JIRA_ISSUE_KEY="${{ steps.get_pr.outputs.jira_issue_key }}"
+
+          gh pr comment "$PR_NUMBER" --body "🤖 Coding Agent triggered!
+
+          Processing PR comments for $JIRA_ISSUE_KEY..."
+
+  trigger-fix-pr:
+    needs: check-and-dispatch
+    uses: ./.github/workflows/coding-agent-fix-pr.yaml
+    with:
+      jira_issue_key: ${{ needs.check-and-dispatch.outputs.jira_issue_key }}
+      branch_name: ${{ needs.check-and-dispatch.outputs.branch_name }}
+    secrets:
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+      GITHUB_CODING_AGENT_APP_ID: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+      GITHUB_CODING_AGENT_KEY: ${{ secrets.GITHUB_CODING_AGENT_KEY }}

@@ -1,0 +1,103 @@
+name: Deploy Custom URL (Dev Backend)
+
+run-name: Custom Deploy (${{ inputs.slot_name }}) from ${{ inputs.branch_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch_name:
+        description: 'Branch to deploy'
+        required: true
+        default: 'main'
+      slot_name:
+        description: 'Name of the custom environment (e.g., demosite)'
+        required: true
+        default: 'customdemo'
+  workflow_call:
+    inputs:
+      branch_name:
+        required: true
+        type: string
+      slot_name:
+        required: true
+        type: string
+    secrets:
+      GITHUB_CODING_AGENT_APP_ID:
+        required: true
+      GITHUB_CODING_AGENT_KEY:
+        required: true
+      AZURE_STATIC_WEB_APPS_API_TOKEN:
+        required: true
+      REACT_APP_DESCOPE_PROJECT_ID:
+        required: true
+      REACT_APP_MSAL_AUTHORITY:
+        required: true
+      REACT_APP_MSAL_CLIENT_ID:
+        required: true
+      REACT_APP_APPLICATIONINSIGHTS_CONNECTION_STRING:
+        required: true
+    outputs:
+      static_web_app_url:
+        description: "The static web app url for the custom environment"
+        value: ${{ jobs.build_and_deploy_job.outputs.static_web_app_url }}
+
+# Standard environment variables
+env:
+  APP_LOCATION: "/" 
+  API_LOCATION: "api" 
+  APP_ARTIFACT_LOCATION: "build" 
+
+permissions:
+  contents: read
+  actions: read
+  checks: write
+
+jobs:
+  build_and_deploy_job:
+    environment: 
+        name: dev 
+    
+    runs-on: ubuntu-latest
+    name: Build and Deploy Custom
+    outputs:
+      static_web_app_url: ${{ steps.builddeploy.outputs.static_web_app_url }}
+    steps:
+      - name: Create GitHub App token
+        uses: actions/create-github-app-token@v1
+        id: app_token
+        with:
+          app-id: ${{ secrets.GITHUB_CODING_AGENT_APP_ID }}
+          private-key: ${{ secrets.GITHUB_CODING_AGENT_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          ref: ${{ inputs.branch_name }} # Checkout the specific branch requested
+          token: ${{ steps.app_token.outputs.token }}
+
+      - name: Sanitize slot name
+        id: sanitize_slot
+        run: |
+          SLOT_NAME="${{ inputs.slot_name }}"
+          # Remove dashes and underscores from slot name
+          SANITIZED_SLOT=$(echo "$SLOT_NAME" | tr -d '_-')
+          echo "sanitized_slot=$SANITIZED_SLOT" >> $GITHUB_OUTPUT
+          echo "Original slot name: $SLOT_NAME"
+          echo "Sanitized slot name: $SANITIZED_SLOT"
+
+      - name: Build And Deploy
+        id: builddeploy
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          # Uses the token from the 'dev' environment
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }} 
+          repo_token: ${{ steps.app_token.outputs.token }}
+          action: "upload"
+          
+          # Configuration
+          app_location: ${{ env.APP_LOCATION }}
+          api_location: ${{ env.API_LOCATION }}
+          app_artifact_location: ${{ env.APP_ARTIFACT_LOCATION }}
+          
+          # Slot name is sanitized to remove dashes and underscores
+          deployment_environment: ${{ steps.sanitize_slot.outputs.sanitized_slot }}
